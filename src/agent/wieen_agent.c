@@ -2198,18 +2198,6 @@ static void wieen_preresume(void* L)
         g_probe_done = 1;
         run_probe(L);
     }
-    else if (g_toast_state == 1)
-    {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        double t = (double)now.tv_sec + (double)now.tv_nsec / 1e9;
-        if (t >= g_toast_next)
-        {
-            g_toast_next = t + 1.0;
-            if (run_toast(L))
-                g_toast_state = 2;
-        }
-    }
     else if (__atomic_load_n(&g_pending_ready, __ATOMIC_RELAXED))
     {
         if (g_want_caps && env_flag("WIEEN_INTHREAD"))
@@ -2243,6 +2231,23 @@ static void wieen_preresume(void* L)
         else
             wieen_log("wieen: that state does not look like a Luau state (%s), "
                       "skipping\n", state_problem(L));
+    }
+    else if (g_toast_state == 1)
+    {
+        /*
+         * The greeting waits for the player to show up, and it is tried
+         * again a second later.  It must never win over a command of the
+         * host: the greeting is cosmetic, the command is the work.
+         */
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double t = (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+        if (t >= g_toast_next)
+        {
+            g_toast_next = t + 1.0;
+            if (run_toast(L))
+                g_toast_state = 2;
+        }
     }
     g_in_preresume = 0;
 }

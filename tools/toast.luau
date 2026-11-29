@@ -11,16 +11,6 @@
 -- statement boundaries, and the loader of the client refuses a statement
 -- that is too big.
 
-local player = game:GetService("Players").LocalPlayer
-if not player then
-    return "wait-player"
-end
-
-local pg = player:FindFirstChild("PlayerGui")
-if not pg then
-    return "wait-gui"
-end
-
 -- The logo of the notification is an image of Roblox, so it has to be
 -- uploaded once and referenced by its id: "rbxassetid://<id>".  While the
 -- string is empty the notification goes without it.
