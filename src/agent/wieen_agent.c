@@ -1474,7 +1474,8 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                 wieen_log("wieen: the script failed in the thread of the "
                           "game: %s\n", why ? why : "(no message)");
                 if (why && (strstr(why, "yieldable") ||
-                            strstr(why, "yield across")))
+                            strstr(why, "yield across") ||
+                            strstr(why, "wieen-needs-yield")))
                 {
                     wieen_log("wieen: the script yields, it runs outside the "
                               "thread of the game\n");
@@ -1491,6 +1492,22 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
             }
             else
             {
+                /*
+                 * A fetch inside a pcall cannot be seen by the error of the
+                 * call: pcall keeps it and the script goes on with a wrong
+                 * value.  The chunk says so itself: the wrapper puts a
+                 * marker in front of the result when the script asked for a
+                 * yield it could not take.
+                 */
+                size_t rlen = 0;
+                const char* r = g_tolstring(parent, -1, &rlen);
+                if (r && rlen >= 2 && r[0] == '\1' && r[1] == 'n')
+                {
+                    wieen_log("wieen: the script needs a yield, it runs "
+                              "outside the thread of the game\n");
+                    *ptop = savedtop;
+                    fallback = 1;
+                }
                 status = 0;
             }
         }
@@ -1693,6 +1710,47 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                     }
                 }
 
+                /*
+                 * A wait on a signal (RunService.RenderStepped:Wait) or a
+                 * bare task.wait(): the scheduler of the game will never
+                 * resume a thread of ours, so the frame is waited for here
+                 * and the time it took is the value of the wait.
+                 */
+                if (!src || srclen == 0)
+                {
+                    struct timespec t0, t1;
+                    clock_gettime(CLOCK_MONOTONIC, &t0);
+                    usleep(16000);
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    double dt = (double)(t1.tv_sec - t0.tv_sec) +
+                                (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+                    char* top = *(char**)((char*)thread + LSTATE_TOP);
+                    if (is_mapped(top) && is_mapped(top + 16))
+                    {
+                        *(double*)top = dt;
+                        *(int*)(top + 12) = 3; /* the tag of a number */
+                        *(char**)((char*)thread + LSTATE_TOP) = top + 16;
+                        nargs = 1;
+                    }
+                    if (++waits > 100000)
+                    {
+                        status = -1;
+                        *message = "the script waits over and over";
+                        break;
+                    }
+                    if (++resumes > 100000)
+                    {
+                        status = -1;
+                        *message = "the script yields over and over";
+                        break;
+                    }
+                    continue;
+                }
+
+                if (resumes % 1000 == 0)
+                    wieen_log("wieen: resume %d, the yield is %s of %lu bytes\n",
+                              resumes, src ? "a string" : "not a string",
+                              (unsigned long)srclen);
                 if (++resumes > 10000)
                 {
                     status = -1;

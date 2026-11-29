@@ -128,7 +128,13 @@ BOOTSTRAP = """\
 --
 -- The local shadows the global one, so the scripts of the game keep
 -- seeing the stub of the client and are not touched.
+--
+-- A yield is refused inside a pcall in the thread of the game, and a
+-- script that loads its code there must not go on with a wrong answer:
+-- the flag tells the agent to run the whole chunk where a yield is
+-- allowed.
 local loadstring = function(src)
+    if not coroutine.isyieldable() then __wieen_ny = true; error("wieen-needs-yield") end
     return coroutine.yield(src)
 end
 """
@@ -136,7 +142,7 @@ end
 
 # a loadstring source may be a link: it is downloaded here, because the
 # client has no http client of its own
-FETCH_LIMIT = 1024 * 1024
+FETCH_LIMIT = 8 * 1024 * 1024
 _fetch_cache: dict[str, bytes] = {}
 
 
@@ -253,8 +259,8 @@ def lua_value(value) -> str:
 # that is flushed to the host by the next chunk.  Nothing of it yields in
 # the middle of a script, so `wait` and the scheduler of the game keep
 # working after a writefile.
-SNAPSHOT_FILE_LIMIT = 512 * 1024
-SNAPSHOT_TOTAL_LIMIT = 4 * 1024 * 1024
+SNAPSHOT_FILE_LIMIT = 2 * 1024 * 1024
+SNAPSHOT_TOTAL_LIMIT = 8 * 1024 * 1024
 
 FILES_PRELUDE_BODY = r"""
 local __fs = _G.__wieen_fs
@@ -371,6 +377,12 @@ listfiles = function(p)
     return out
 end
 getgenv = getgenv or function() return _G end
+-- Dex takes a saveinstance of the executor when it is there, and otherwise
+-- loads one from a link that no longer exists: the stub keeps the explorer
+-- itself working and says plainly that saving is not there.
+saveinstance = saveinstance or function()
+    error("saveinstance is not a part of this executor", 2)
+end
 """
 
 

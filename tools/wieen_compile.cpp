@@ -253,7 +253,7 @@ bool translate_opcodes(char* bytecode, size_t size, std::string& error)
  * split into small pieces any more; the parts only have to stay under a
  * sane cap in case a script is enormous.
  */
-static const size_t kPartCap = 4 * 1024 * 1024;
+static const size_t kPartCap = 12 * 1024 * 1024;
 
 static void put_u32(std::string& s, size_t at, uint32_t v)
 {
@@ -310,7 +310,11 @@ static bool rewrite_httpget(std::string& text);
  * loadstring.
  */
 static const char kHttpPrelude[] =
-    "_WH = function(u) return (coroutine.yield(\"\\1h:\" .. u))() end\n";
+    "_WH = function(u)\n"
+    "if not coroutine.isyieldable() then __wieen_ny = true; error(\"wieen-needs-yield\") end\n"
+    "return (coroutine.yield(\"\\1h:\" .. u))()\n"
+    "end\n"
+    "__WHM = function(self, u) return _WH(u) end\n";
 
 /*
  * The file functions of an executor.  The client has no filesystem of its
@@ -319,7 +323,9 @@ static const char kHttpPrelude[] =
  * script that asks whether it can save its settings gets a yes.
  */
 static const char kFilePrelude[] =
-    "_WF = _WF or function(op, a, b) return (coroutine.yield(\"\\1f:\" .. op"
+    "_WF = _WF or function(op, a, b)\n"
+    "if not coroutine.isyieldable() then __wieen_ny = true; error(\"wieen-needs-yield\") end\n"
+    "return (coroutine.yield(\"\\1f:\" .. op"
     " .. \"\\31\" .. tostring(a) .. \"\\31\" .. tostring(b)))() end\n"
     "writefile = writefile or function(p, d) _WF(\"write\", p, d) end\n"
     "appendfile = appendfile or function(p, d) _WF(\"append\", p, d) end\n"
@@ -508,16 +514,34 @@ public:
             return false;
         if (index->index != "HttpGet" && index->index != "HttpGetAsync")
             return false;
-        Luau::AstExprGlobal* base = index->expr->as<Luau::AstExprGlobal>();
-        if (!base || base->name != "game")
-            return false;
         if (!call->args.size)
             return false;
+        /*
+         * game:HttpGet(url) is the call of a script; game.HttpGet(game, url)
+         * is the same call written the other way, and Dex takes the method
+         * as a value for pcall: then the first argument is the self and the
+         * URL is the one after it.
+         */
+        size_t arg = call->self ? 0 : (call->args.size >= 2 ? 1 : 0);
         span.begin = offset_of(text, call->location.begin);
         span.end = offset_of(text, call->location.end);
-        span.argBegin = offset_of(text, call->args.data[0]->location.begin);
-        span.argEnd =
-            offset_of(text, call->args.data[call->args.size - 1]->location.end);
+        span.argBegin = offset_of(text, call->args.data[arg]->location.begin);
+        span.argEnd = offset_of(text, call->args.data[arg]->location.end);
+        return true;
+    }
+
+    /*
+     * The method taken as a value (pcall(game.HttpGet, game, url)) becomes
+     * a function of our own that takes the self and the address.
+     */
+    bool visit(Luau::AstExprIndexName* index) override
+    {
+        if (index->index == "HttpGet" || index->index == "HttpGetAsync")
+        {
+            edits.push_back({offset_of(text, index->location.begin),
+                             offset_of(text, index->location.end), "__WHM"});
+            return false;
+        }
         return true;
     }
 
@@ -626,7 +650,10 @@ static void stop_returns(std::string& text)
  * downloaded script may load another one the same way.
  */
 static const char kLoadstringPrelude[] =
-    "local loadstring = function(src) return coroutine.yield(src) end\n";
+    "local loadstring = function(src)\n"
+    "if not coroutine.isyieldable() then __wieen_ny = true; error(\"wieen-needs-yield\") end\n"
+    "return coroutine.yield(src)\n"
+    "end\n";
 
 static bool compile_part(const std::string& piece, lua_CompileOptions options,
                          bool keep_upstream, bool stopReturn,
@@ -885,7 +912,17 @@ int main(int argc, char** argv)
          * The extra parentheses make the call give exactly one value, so
          * a script that returns nothing is a nil instead of an error.
          */
-        wrapped += "\nend\nreturn tostring((__wieen()))\n";
+        wrapped += "\nend\n";
+        /*
+         * A script that asks for a yield where it cannot have one (inside a
+         * pcall, in the thread of the game) sets a flag: the marker in
+         * front of the result tells the agent to run the whole chunk again
+         * in a thread where a yield is allowed.
+         */
+        wrapped += "__wieen_ny = nil\n";
+        wrapped += "local __wieen_r = tostring((__wieen()))\n";
+        wrapped += "if __wieen_ny then return \"\\1n\" .. __wieen_r end\n";
+        wrapped += "return __wieen_r\n";
     }
     else if (loadstring)
     {
