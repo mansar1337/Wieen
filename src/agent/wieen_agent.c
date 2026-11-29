@@ -512,7 +512,8 @@ static int g_reject_count;
 static unsigned char* g_installed_g;  /* where our callback is installed */
 static void* g_installed_original;    /* the callback that was there */
 static unsigned long g_preresume_hits;
-static int g_in_preresume;            /* a script of ours is running */
+static __thread int g_in_preresume;   /* a script of ours is running */
+static volatile int g_probing;        /* a VM is being asked who it is */
 static int g_probe_wanted;            /* the next hit has to be probed */
 static int g_probe_done;
 static char g_probe_result[160];
@@ -720,6 +721,23 @@ static void copy_result(char* out, size_t cap, size_t* outlen, const char* text,
  * is restored afterwards, so the game does not notice that we were here.
  */
 /* a loadstring source that is a link: the host downloads it and compiles */
+/* The text of a number: a yield with one of these is a wait. */
+static int is_wait_text(const char* src, size_t len)
+{
+    int digits = 0, dots = 0;
+    for (size_t i = 0; i < len; i++)
+    {
+        char c = src[i];
+        if (c >= '0' && c <= '9')
+            digits++;
+        else if (c == '.')
+            dots++;
+        else
+            return 0;
+    }
+    return digits > 0 && dots <= 1;
+}
+
 static int is_link(const char* src, size_t len)
 {
     return (len > 7 && memcmp(src, "http://", 7) == 0) ||
@@ -1498,6 +1516,7 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
              * the end anyway.
              */
             int resumes = 0;
+            int waits = 0;
             /* a loaded chunk is the result of the yield, so the next
              * resume takes it as an argument */
             int nargs = 0;
@@ -1522,8 +1541,32 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                 size_t srclen = 0;
                 const char* src = g_tolstring(thread, -1, &srclen);
 
+                /*
+                 * A yield with a number is the wait of a script: the
+                 * scheduler of the game is not the one resuming this
+                 * thread, so the pause is taken here and the thread is
+                 * resumed right after it.  Nothing of it goes to the host.
+                 */
+                if (src && srclen && srclen < 16 && is_wait_text(src, srclen))
+                {
+                    double secs = strtod(src, 0);
+                    if (secs > 0.5)
+                        secs = 0.5;
+                    if (secs > 0)
+                        usleep((useconds_t)(secs * 1000000));
+                    if (++waits > 100000)
+                    {
+                        status = -1;
+                        *message = "the script waits over and over";
+                        break;
+                    }
+                    nargs = 0;
+                    continue;
+                }
+
                 if (g_compile && g_conn_fd >= 0 && !is_link(src, srclen) &&
-                    !(src && srclen > 3 && memcmp(src, "\1h:", 3) == 0))
+                    !(src && srclen > 3 && memcmp(src, "\1h:", 3) == 0) &&
+                    !(src && srclen > 3 && memcmp(src, "\1f:", 3) == 0))
                 {
                     /*
                      * The client has its own compiler: the source is
@@ -1570,13 +1613,15 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                          * text of the link.
                          */
                         int http = srclen > 3 && memcmp(src, "\1h:", 3) == 0;
-                        int link = !http && is_link(src, srclen);
+                        int file = srclen > 3 && memcmp(src, "\1f:", 3) == 0;
+                        int link = !http && !file && is_link(src, srclen);
                         const char* prefix = http ? "\x00" "http:"
+                                                  : file ? "\x00" "file:"
                                                   : link ? "\x00" "fetch:"
                                                          : "\x00" "compile:";
-                        size_t plen = http ? 6 : link ? 7 : 9;
-                        const char* body = http ? src + 3 : src;
-                        size_t bodylen = srclen - (http ? 3 : 0);
+                        size_t plen = http ? 6 : file ? 6 : link ? 7 : 9;
+                        const char* body = (http || file) ? src + 3 : src;
+                        size_t bodylen = srclen - ((http || file) ? 3 : 0);
                         char* req = (char*)malloc(plen + bodylen);
                         if (!req)
                         {
@@ -1719,9 +1764,11 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
         }
     }
 
-    if (env_flag("WIEEN_INTHREAD") && g_pcall && g_dcall)
+    if (env_flag("WIEEN_INTHREAD") && g_pcall && g_dcall && !g_inthread_off)
     {
-        /* the stack of the thread of the game is put back as it was */
+        /* the stack of the thread of the game is put back as it was: the
+         * fallback runs in a thread of its own and must not touch it, or
+         * the game thread would lose everything it was doing */
         char** stack = (char**)((char*)parent + LSTATE_STACK);
         char** top = (char**)((char*)parent + LSTATE_TOP);
         *top = *stack + savedoffset;
@@ -1885,6 +1932,50 @@ static void wieen_log_frames(void* L, void* fnval)
  * Runs the pending chunk in the given state.  The stack of the state is
  * restored afterwards, so the game does not notice that we were here.
  */
+static int run_chunk(void* parent, const unsigned char* chunk, size_t bclen,
+                     const char** message, size_t* messagelen)
+{
+    int status = -1;
+    *message = 0;
+    *messagelen = 0;
+
+    if (bclen > 12 && memcmp(chunk, MULTI_MAGIC, 8) == 0)
+    {
+        size_t off = 8;
+        unsigned long count = read_u32(chunk + off);
+        off += 4;
+        wieen_log("wieen: the script comes in %lu parts\n", count);
+        for (unsigned long i = 0; i < count; i++)
+        {
+            if (off + 4 > bclen)
+            {
+                *message = "the parts of the script are broken";
+                *messagelen = strlen(*message);
+                status = -1;
+                break;
+            }
+            unsigned long len = read_u32(chunk + off);
+            off += 4;
+            if (off + len > bclen)
+            {
+                *message = "the parts of the script are broken";
+                *messagelen = strlen(*message);
+                status = -1;
+                break;
+            }
+            status = run_one(parent, chunk + off, len, message, messagelen);
+            off += len;
+            if (status != 0)
+                break;
+        }
+    }
+    else
+    {
+        status = run_one(parent, chunk, bclen, message, messagelen);
+    }
+    return status;
+}
+
 static void run_pending(void* parent)
 {
     size_t bclen;
@@ -1929,42 +2020,7 @@ static void run_pending(void* parent)
 
     const char* message = 0;
     size_t messagelen = 0;
-    int status = -1;
-
-    if (bclen > 12 && memcmp(chunk, MULTI_MAGIC, 8) == 0)
-    {
-        size_t off = 8;
-        unsigned long count = read_u32(chunk + off);
-        off += 4;
-        wieen_log("wieen: the script comes in %lu parts\n", count);
-        for (unsigned long i = 0; i < count; i++)
-        {
-            if (off + 4 > bclen)
-            {
-                message = "the parts of the script are broken";
-                messagelen = strlen(message);
-                status = -1;
-                break;
-            }
-            unsigned long len = read_u32(chunk + off);
-            off += 4;
-            if (off + len > bclen)
-            {
-                message = "the parts of the script are broken";
-                messagelen = strlen(message);
-                status = -1;
-                break;
-            }
-            status = run_one(parent, chunk + off, len, &message, &messagelen);
-            off += len;
-            if (status != 0)
-                break;
-        }
-    }
-    else
-    {
-        status = run_one(parent, chunk, bclen, &message, &messagelen);
-    }
+    int status = run_chunk(parent, chunk, bclen, &message, &messagelen);
 
     /* Copy while the Luau string is alive, then remove the thread reference. */
     pthread_mutex_lock(&g_lock);
@@ -1990,50 +2046,36 @@ static void run_pending(void* parent)
     g_finished = 1;
     pthread_cond_signal(&g_done);
     pthread_mutex_unlock(&g_lock);
+    wieen_log("wieen: the result is ready, %lu bytes\n",
+              (unsigned long)g_result_len);
 
 }
 /*
  * The client runs more than one Luau VM, and only one of them is the one
  * the game itself uses.  The probe asks a VM what it can see: the game VM
  * knows `game` and `workspace`, the other ones do not.
+ *
+ * It has its own buffer and never touches the pending command of the
+ * socket: a probe that stole the result of a command made the host wait
+ * for an answer that never came.
  */
 static void run_probe(void* L)
 {
-    static char saved[MAX_MESSAGE];
-    static char savedresult[MAX_MESSAGE];
-    size_t savedlen = 0, savedresultlen = 0;
-    int savedready = 0, savedfinished = 0;
+    char result[256];
+    result[0] = 0;
+
+    const char* message = 0;
+    size_t messagelen = 0;
+    int status = run_chunk(L, wieen_probe, wieen_probe_size, &message,
+                           &messagelen);
+    if (status == 0 && message)
+        snprintf(result, sizeof(result), "%.*s", (int)messagelen, message);
+    else if (status != 0)
+        snprintf(result, sizeof(result), "(the probe failed: %s)",
+                 message ? message : "no message");
 
     pthread_mutex_lock(&g_lock);
-    savedlen = g_pending_len;
-    savedready = g_pending_ready;
-    savedfinished = g_finished;
-    savedresultlen = g_result_len;
-    if (g_pending_len && g_pending_len < sizeof(saved))
-        memcpy(saved, g_pending, g_pending_len);
-    if (g_result_len && g_result_len < sizeof(savedresult))
-        memcpy(savedresult, g_result, g_result_len);
-    memcpy(g_pending, wieen_probe, wieen_probe_size);
-    g_pending_len = wieen_probe_size;
-    g_pending_ready = 1;
-    g_finished = 0;
-    pthread_mutex_unlock(&g_lock);
-
-    run_pending(L);
-
-    pthread_mutex_lock(&g_lock);
-    snprintf(g_probe_result, sizeof(g_probe_result), "%.*s",
-             (int)sizeof(g_probe_result) - 1, g_result);
-    if (savedlen && savedlen < sizeof(saved))
-    {
-        memcpy(g_pending, saved, savedlen);
-        g_pending_len = savedlen;
-    }
-    if (savedresultlen && savedresultlen < sizeof(savedresult))
-        memcpy(g_result, savedresult, savedresultlen);
-    g_result_len = savedresultlen;
-    g_pending_ready = savedready;
-    g_finished = savedfinished;
+    snprintf(g_probe_result, sizeof(g_probe_result), "%s", result);
     pthread_mutex_unlock(&g_lock);
 
     wieen_log("wieen: the VM at %p says %s\n", g_installed_g, g_probe_result);
@@ -2043,54 +2085,33 @@ static void run_probe(void* L)
  * The greeting of the experience.  It runs once the state of the game is
  * known, in the thread of the game and with the rights lent for the call,
  * and it is repeated while the place is still coming up ("wait") or the
- * call fails.  The command of the socket is put aside for the moment.
+ * call fails.  It has its own buffer and never touches the pending command
+ * of the socket: the greeting is cosmetic, the command is the work.
  */
 static int run_toast(void* L)
 {
-    static char saved[MAX_MESSAGE];
-    static char savedresult[MAX_MESSAGE];
     static int attempts;
-    size_t savedlen = 0, savedresultlen = 0;
-    int savedready = 0, savedfinished = 0;
-
-    pthread_mutex_lock(&g_lock);
-    savedlen = g_pending_len;
-    savedready = g_pending_ready;
-    savedfinished = g_finished;
-    savedresultlen = g_result_len;
-    if (savedlen && savedlen < sizeof(saved))
-        memcpy(saved, g_pending, savedlen);
-    if (savedresultlen && savedresultlen < sizeof(savedresult))
-        memcpy(savedresult, g_result, savedresultlen);
-    memcpy(g_pending, wieen_toast, wieen_toast_size);
-    g_pending_len = wieen_toast_size;
-    g_pending_ready = 1;
-    g_finished = 0;
-    g_result_len = 0;
-    g_result[0] = 0;
-    pthread_mutex_unlock(&g_lock);
+    char result[256];
+    result[0] = 0;
 
     g_force_inthread = 1;
-    run_pending(L);
+    const char* message = 0;
+    size_t messagelen = 0;
+    int status = run_chunk(L, wieen_toast, wieen_toast_size, &message,
+                           &messagelen);
     g_force_inthread = 0;
 
-    pthread_mutex_lock(&g_lock);
+    if (status == 0 && message)
+        snprintf(result, sizeof(result), "%.*s", (int)messagelen, message);
+    else if (status != 0)
+        snprintf(result, sizeof(result), "error: %s",
+                 message ? message : "(no message)");
+
     attempts++;
-    int waiting = strncmp(g_result, "wait", 4) == 0 ||
-                  strncmp(g_result, "error", 5) == 0;
+    int waiting = strncmp(result, "wait", 4) == 0 ||
+                  strncmp(result, "error", 5) == 0;
     if (!waiting || attempts == 1 || (attempts % 10) == 0)
-        wieen_log("wieen: the greeting, try %d: %s\n", attempts, g_result);
-    if (savedlen && savedlen < sizeof(saved))
-    {
-        memcpy(g_pending, saved, savedlen);
-        g_pending_len = savedlen;
-    }
-    if (savedresultlen && savedresultlen < sizeof(savedresult))
-        memcpy(g_result, savedresult, savedresultlen);
-    g_result_len = savedresultlen;
-    g_pending_ready = savedready;
-    g_finished = savedfinished;
-    pthread_mutex_unlock(&g_lock);
+        wieen_log("wieen: the greeting, try %d: %s\n", attempts, result);
 
     /* the place is slow to come up: a try a second for ten minutes */
     return !waiting || attempts > 600;
@@ -2192,6 +2213,13 @@ static void wieen_preresume(void* L)
     __atomic_add_fetch(&g_preresume_hits, 1, __ATOMIC_RELAXED);
     if (g_installed_original)
         ((void (*)(void*))g_installed_original)(L);
+    if (g_probing)
+    {
+        /* the hook is on a VM that is only being asked who it is: a
+         * command must wait for the real one */
+        g_in_preresume = 0;
+        return;
+    }
     if (g_probe_wanted)
     {
         g_probe_wanted = 0;
@@ -2524,18 +2552,31 @@ static int install_preresume(unsigned char* g)
  */
 static int g_want_experience; /* the app is in use, the experience is awaited */
 
+/* A command of the host is in flight: nothing may be moved under it. */
+static int host_busy(void)
+{
+    return __atomic_load_n(&g_exec_active, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_pending_ready, __ATOMIC_RELAXED);
+}
+
 /* Hooks a candidate, waits for it to resume, and asks the probe who it is.
  * The answer is written to `out`; 1 means the VM resumed something. */
-static int probe_candidate(unsigned char* g, long wait_ms, char* out,
-                           size_t cap)
+static int probe_candidate_run(unsigned char* g, long wait_ms, char* out,
+                               size_t cap)
 {
+    if (host_busy())
+        return 0;
     install_preresume(g);
     long steps = wait_ms / 100;
     if (steps < 1)
         steps = 1;
     unsigned long before = g_preresume_hits;
     for (long t = 0; t < steps && g_preresume_hits == before; t++)
+    {
+        if (host_busy())
+            return 0;
         usleep(100000);
+    }
     if (g_preresume_hits == before)
     {
         snprintf(out, cap, "(it does not resume anything)");
@@ -2544,9 +2585,27 @@ static int probe_candidate(unsigned char* g, long wait_ms, char* out,
     g_probe_wanted = 1;
     g_probe_done = 0;
     for (long t = 0; t < steps && !g_probe_done; t++)
+    {
+        if (host_busy())
+            return 0;
         usleep(100000);
+    }
     snprintf(out, cap, "%s", g_probe_result);
     return 1;
+}
+
+/* A probe moves the hook for a moment; a command of the host must not be
+ * taken by the VM being asked, so the hook stands aside while it runs and
+ * goes back to the state of the game right after. */
+static int probe_candidate(unsigned char* g, long wait_ms, char* out,
+                           size_t cap)
+{
+    g_probing = 1;
+    int found = probe_candidate_run(g, wait_ms, out, cap);
+    g_probing = 0;
+    if (!found && g_global_state)
+        install_preresume(g_global_state);
+    return found;
 }
 
 /* 1 when the answer of the probe names an experience, 0 when it is the app
@@ -2559,6 +2618,18 @@ static int is_experience(const char* name)
 
 static void* selector_thread(void* arg);
 static void* watcher_thread(void* arg);
+
+static int g_watcher_started;
+
+static void start_watcher(void)
+{
+    if (g_watcher_started)
+        return;
+    g_watcher_started = 1;
+    pthread_t thread;
+    if (pthread_create(&thread, 0, watcher_thread, 0) == 0)
+        pthread_detach(thread);
+}
 
 static void* selector_thread(void* arg)
 {
@@ -2599,6 +2670,7 @@ static void* selector_thread(void* arg)
                           g_global_state, name);
                 if (env_flag("WIEEN_RICHCAPS"))
                     collect_capabilities(g_candidates[i]);
+                start_watcher();
                 return 0;
             }
             remove_preresume();
@@ -2614,14 +2686,12 @@ static void* selector_thread(void* arg)
             if (app == live)
             {
                 g_want_experience = 1;
-                pthread_t thread;
-                if (pthread_create(&thread, 0, watcher_thread, 0) == 0)
-                    pthread_detach(thread);
                 wieen_log("wieen: only the app is here, the state in use is "
                           "%p; waiting for the experience\n", g_global_state);
             }
             else
                 wieen_log("wieen: the state in use is %p\n", g_global_state);
+            start_watcher();
             return 0;
         }
         usleep(500000);
@@ -2631,32 +2701,58 @@ static void* selector_thread(void* arg)
 }
 
 /*
- * The player can join an experience after the client has started, and the
- * DataModel of it comes with a Luau VM of its own.  This keeps looking for
- * new global states while the app VM is in use, asks each of them who it
- * is, and moves the hook when the experience shows up.
+ * Two jobs, for as long as the client lives:
+ *
+ *  - the player can join an experience after the client has started, and
+ *    its DataModel comes with a Luau VM of its own; the watcher looks for
+ *    new global states while the app VM is in use and moves the hook there;
+ *
+ *  - the client can replace the state of the game later (a teleport, a
+ *    rejoin, a new VM), and then the hook points into memory nobody calls
+ *    any more: the commands would wait forever.  The watcher notices that
+ *    the slot no longer holds our callback and hooks the live VM again.
  */
 static void* watcher_thread(void* arg)
 {
     (void)arg;
-    while (g_want_experience)
+    for (;;)
     {
-        usleep(3000000);
-        if (!g_want_experience)
-            break;
+        usleep(2000000);
+
         /* a script of ours may be in flight: it must not be disturbed */
         if (__atomic_load_n(&g_exec_active, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&g_pending_ready, __ATOMIC_RELAXED))
             continue;
+
+        int installed =
+            g_installed_g && is_mapped(g_installed_g + 0x678) &&
+            *(void**)(g_installed_g + 0x678) == (void*)wieen_preresume;
+
+        if (installed && !g_want_experience)
+            continue; /* the hook is where the game runs its scripts */
+
+        if (g_installed_g && !installed)
+        {
+            wieen_log("wieen: the hook is gone from %p, looking again\n",
+                      g_installed_g);
+            g_installed_g = 0;
+            g_installed_original = 0;
+            g_global_state = 0;
+            /* the old addresses may be free memory now: collect anew */
+            g_candidate_count = 0;
+        }
+
         int before = g_candidate_count;
         find_global_state();
         if (g_candidate_count == before)
             continue;
-        wieen_log("wieen: %d more Luau states appeared\n",
-                  g_candidate_count - before);
+
         unsigned char* chosen = 0;
-        for (int i = before; i < g_candidate_count && !chosen; i++)
+        int start = installed ? before : 0;
+        for (int i = start; i < g_candidate_count && !chosen; i++)
         {
+            if (host_busy())
+                break;
             char name[160];
             if (!probe_candidate(g_candidates[i], 5000, name, sizeof(name)))
                 continue;
@@ -2669,15 +2765,35 @@ static void* watcher_thread(void* arg)
             install_preresume(chosen);
             g_global_state = chosen;
             g_want_experience = 0;
-            /* The app VM is replaced by the one of the experience: the
-             * greeting has not run yet, so it starts from the beginning. */
+            /* A new VM means the greeting has not run there yet. */
             if (!g_toast_state)
                 g_toast_state = 1;
             wieen_log("wieen: the VM of the experience is %p, the scripts "
                       "run there now\n", chosen);
         }
-        else
+        else if (installed)
+        {
+            /* the probes left the hook on a candidate of their own */
             install_preresume(g_global_state);
+        }
+        else
+        {
+            /* Nothing answers as an experience, but something resumes:
+             * take it and keep looking for the experience. */
+            for (int i = 0; i < g_candidate_count; i++)
+            {
+                char name[160];
+                if (!probe_candidate(g_candidates[i], 2000, name,
+                                     sizeof(name)))
+                    continue;
+                install_preresume(g_candidates[i]);
+                g_global_state = g_candidates[i];
+                g_want_experience = 1;
+                wieen_log("wieen: the state in use is %p (%s), still looking "
+                          "for the experience\n", g_global_state, name);
+                break;
+            }
+        }
     }
     return 0;
 }
@@ -2695,12 +2811,12 @@ static void* watcher_thread(void* arg)
  */
 static int ensure_preresume(void)
 {
-    if (g_global_state)
-        return 1;
-    for (int i = 0; i < 600 && !g_global_state; i++)
+    for (int i = 0; i < 600; i++)
+    {
+        if (g_global_state && !g_probing)
+            return 1;
         usleep(100000);
-    if (g_global_state)
-        return 1;
+    }
     wieen_log("wieen: could not find the global state of Luau\n");
     return 0;
 }
@@ -3238,7 +3354,7 @@ static void serve(int fd)
         /* wait for the game to run it */
         struct timespec deadline;
         clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_sec += 10;
+        deadline.tv_sec += 30;
         pthread_mutex_lock(&g_lock);
         while (!g_finished)
         {
@@ -3255,7 +3371,7 @@ static void serve(int fd)
             g_pending_ready = 0;
             g_pending_len = 0;
             snprintf(g_result, sizeof(g_result),
-                     "the game did not run the script - no Luau state is active");
+                     "the game did not pick the script up in time");
             g_result_len = strlen(g_result);
         }
         uint32_t outlen = (uint32_t)g_result_len;
@@ -3266,6 +3382,7 @@ static void serve(int fd)
             return;
         if (outlen && write_exact(fd, g_result, outlen) != 0)
             return;
+        wieen_log("wieen: the answer is sent, %u bytes\n", outlen);
     }
 }
 

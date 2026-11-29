@@ -20,6 +20,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import sys
 import time
 import urllib.error
@@ -179,6 +180,325 @@ def lua_text_chunk(data: bytes) -> str:
     return "return [" + eq + "[\n" + data.decode("utf-8", "surrogateescape") + "]" + eq + "]"
 
 
+def is_text(data: bytes) -> bool:
+    """Whether the bytes can be written into a Luau source as they are."""
+    if b"\x00" in data:
+        return False
+    try:
+        data.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def lua_literal(data: bytes) -> str:
+    """The bytes as a Lua string literal, escaped for everything else."""
+    out = ['"']
+    for byte in data:
+        if byte == 0x22:
+            out.append('\\"')
+        elif byte == 0x5C:
+            out.append("\\\\")
+        elif byte == 0x0A:
+            out.append("\\n")
+        elif 32 <= byte < 127:
+            out.append(chr(byte))
+        else:
+            out.append("\\%03d" % byte)
+    out.append('"')
+    return "".join(out)
+
+
+def lua_bytes_chunk(data: bytes) -> str:
+    """A Lua source that returns the bytes, escapes for everything else.
+
+    An asset of a script is a picture, not a source: it has no text form,
+    so every byte outside the printable range goes as a decimal escape.
+    """
+    return "return " + lua_literal(data)
+
+
+# the files a script reads and writes live here, next to the agent; the
+# sandbox of the client has no filesystem of its own
+def workspace() -> Path:
+    root = wieen_dir() / "workspace"
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
+def workspace_path(raw: str) -> Path:
+    """Resolve a script's path inside the workspace, never above it."""
+    root = workspace()
+    cleaned = raw.replace("\\", "/").lstrip("/")
+    path = (root / cleaned).resolve()
+    if path != root and root not in path.parents:
+        raise ValueError("the path leaves the workspace")
+    return path
+
+
+def lua_value(value) -> str:
+    if value is None:
+        return "nil"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, (list, tuple)):
+        return "{" + ",".join(lua_quote(str(v)) for v in value) + "}"
+    return lua_quote(str(value))
+
+
+# a snapshot of the workspace is embedded into every chunk: the file
+# functions of a script read it, and the writes are collected in a table
+# that is flushed to the host by the next chunk.  Nothing of it yields in
+# the middle of a script, so `wait` and the scheduler of the game keep
+# working after a writefile.
+SNAPSHOT_FILE_LIMIT = 512 * 1024
+SNAPSHOT_TOTAL_LIMIT = 4 * 1024 * 1024
+
+FILES_PRELUDE_BODY = r"""
+local __fs = _G.__wieen_fs
+if type(__fs) ~= "table" then
+    __fs = { files = {}, writes = {}, del = {}, mk = {}, rm = {}, dirs = {} }
+    _G.__wieen_fs = __fs
+end
+__fs.root = %ROOT%
+__fs.files = {%FILES%}
+__fs.dirs = {%DIRS%}
+if next(__fs.writes) or next(__fs.del) or next(__fs.mk) or next(__fs.rm) then
+    local parts = {}
+    for p, d in pairs(__fs.writes) do
+        parts[#parts + 1] = "w\31" .. #p .. "\31" .. p .. #d .. "\31" .. d
+    end
+    for p in pairs(__fs.del) do
+        parts[#parts + 1] = "d\31" .. #p .. "\31" .. p .. "0\31"
+    end
+    for p in pairs(__fs.mk) do
+        parts[#parts + 1] = "m\31" .. #p .. "\31" .. p .. "0\31"
+    end
+    for p in pairs(__fs.rm) do
+        parts[#parts + 1] = "r\31" .. #p .. "\31" .. p .. "0\31"
+    end
+    local __f = coroutine.yield("\1f:flush\31\31" .. table.concat(parts))
+    if __f then __f() end
+    __fs.writes = {}
+    __fs.del = {}
+    __fs.mk = {}
+    __fs.rm = {}
+end
+local function __norm(p)
+    p = tostring(p):gsub("\\", "/")
+    p = p:gsub("^/+", "")
+    return (p:gsub("/+$", ""))
+end
+local function __prefix(p)
+    if p == "" then return "" end
+    return p .. "/"
+end
+writefile = function(p, d)
+    p = __norm(p)
+    d = tostring(d)
+    __fs.files[p] = d
+    __fs.writes[p] = d
+    __fs.del[p] = nil
+end
+appendfile = function(p, d)
+    p = __norm(p)
+    local old = __fs.files[p] or ""
+    __fs.files[p] = old .. tostring(d)
+    __fs.writes[p] = __fs.files[p]
+    __fs.del[p] = nil
+end
+readfile = function(p)
+    p = __norm(p)
+    local v = __fs.files[p]
+    if v == nil then error("wieen: no such file: " .. p, 2) end
+    return v
+end
+isfile = function(p)
+    return __fs.files[__norm(p)] ~= nil
+end
+isfolder = function(p)
+    p = __norm(p)
+    if __fs.dirs[p] then return true end
+    local pre = __prefix(p)
+    for k in pairs(__fs.files) do
+        if k:sub(1, #pre) == pre then return true end
+    end
+    return false
+end
+makefolder = function(p)
+    p = __norm(p)
+    __fs.dirs[p] = true
+    __fs.mk[p] = true
+end
+delfile = function(p)
+    p = __norm(p)
+    __fs.files[p] = nil
+    __fs.writes[p] = nil
+    __fs.del[p] = true
+end
+delfolder = function(p)
+    p = __norm(p)
+    local pre = __prefix(p)
+    for k in pairs(__fs.files) do
+        if k:sub(1, #pre) == pre then
+            __fs.files[k] = nil
+            __fs.writes[k] = nil
+            __fs.del[k] = true
+        end
+    end
+    for k in pairs(__fs.dirs) do
+        if k == p or k:sub(1, #pre) == pre then
+            __fs.dirs[k] = nil
+            __fs.rm[k] = true
+        end
+    end
+end
+listfiles = function(p)
+    p = __norm(p)
+    local pre = __prefix(p)
+    local seen, out = {}, {}
+    local function add(k)
+        if k:sub(1, #pre) ~= pre then return end
+        local name = k:sub(#pre + 1):match("^[^/]+")
+        if not name or seen[name] then return end
+        seen[name] = true
+        out[#out + 1] = __fs.root .. pre .. name
+    end
+    for k in pairs(__fs.files) do add(k) end
+    for k in pairs(__fs.dirs) do add(k) end
+    return out
+end
+getgenv = getgenv or function() return _G end
+"""
+
+
+def snapshot() -> tuple[Path, list[tuple[str, bytes]], set[str]]:
+    """The files of the workspace a script may see."""
+    root = workspace()
+    files: list[tuple[str, bytes]] = []
+    dirs: set[str] = set()
+    total = 0
+    for base, subdirs, names in os.walk(root, followlinks=False):
+        rel_base = os.path.relpath(base, root)
+        rel_base = "" if rel_base == "." else rel_base.replace(os.sep, "/")
+        if rel_base:
+            dirs.add(rel_base)
+        for name in sorted(names):
+            path = Path(base) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if len(data) > SNAPSHOT_FILE_LIMIT or total + len(data) > SNAPSHOT_TOTAL_LIMIT:
+                continue
+            rel = f"{rel_base}/{name}" if rel_base else name
+            files.append((rel, data))
+            total += len(data)
+    return root, files, dirs
+
+
+def files_table_lua() -> str:
+    """The workspace as a Lua table literal, for the answer to a flush."""
+    _, files, _ = snapshot()
+    return "{" + ",".join(
+        f"[{lua_literal(rel.encode())}]={lua_literal(data)}"
+        for rel, data in files) + "}"
+
+
+def files_prelude() -> str:
+    """The file functions of a script, with a snapshot of the workspace."""
+    root, files, dirs = snapshot()
+    body = FILES_PRELUDE_BODY
+    body = body.replace("%ROOT%", lua_literal((str(root) + "/").encode()))
+    body = body.replace("%FILES%", ",".join(
+        f"[{lua_literal(rel.encode())}]={lua_literal(data)}" for rel, data in files))
+    body = body.replace("%DIRS%", ",".join(
+        f"[{lua_literal(d.encode())}]=true" for d in sorted(dirs)))
+    return body
+
+
+def flush_op(payload: bytes) -> None:
+    """Apply the writes a script collected, in the order it made them."""
+    index = 0
+    while index < len(payload):
+        kind = payload[index:index + 1]
+        index += 1
+        if payload[index:index + 1] != b"\x1f":
+            raise ValueError("the flush payload is broken")
+        index += 1
+
+        def number() -> int:
+            nonlocal index
+            start = index
+            while index < len(payload) and payload[index:index + 1].isdigit():
+                index += 1
+            if start == index or payload[index:index + 1] != b"\x1f":
+                raise ValueError("the flush payload is broken")
+            value = int(payload[start:index])
+            index += 1
+            return value
+
+        name_len = number()
+        name = payload[index:index + name_len].decode("utf-8", "surrogateescape")
+        index += name_len
+        data_len = number()
+        data = payload[index:index + data_len]
+        index += data_len
+        if kind == b"w":
+            path = workspace_path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        elif kind == b"d":
+            file_op("delfile", name, "")
+        elif kind == b"m":
+            file_op("makefolder", name, "")
+        elif kind == b"r":
+            file_op("delfolder", name, "")
+        else:
+            raise ValueError(f"unknown flush entry: {kind!r}")
+
+
+def file_op(op: str, raw_path: str, data: str):
+    """One call of the file functions of a script, done on this side."""
+    path = workspace_path(raw_path)
+    payload = data.encode("utf-8", "surrogateescape")
+    if op == "write":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        return None
+    if op == "append":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as handle:
+            handle.write(payload)
+        return None
+    if op == "read":
+        if not path.is_file():
+            raise FileNotFoundError(f"no such file: {raw_path}")
+        return path.read_bytes().decode("utf-8", "surrogateescape")
+    if op == "isfile":
+        return path.is_file()
+    if op == "isfolder":
+        return path.is_dir()
+    if op == "makefolder":
+        path.mkdir(parents=True, exist_ok=True)
+        return None
+    if op == "delfile":
+        path.unlink(missing_ok=True)
+        return None
+    if op == "delfolder":
+        shutil.rmtree(path, ignore_errors=True)
+        return None
+    if op == "listfiles":
+        if not path.is_dir():
+            return []
+        return [str(p) for p in sorted(path.iterdir())]
+    raise ValueError(f"unknown file operation: {op}")
+
+
 class Agent:
     """Client for the agent's socket protocol: [u32 len][payload]."""
 
@@ -214,7 +534,8 @@ class Agent:
             buf += chunk
         return buf
 
-    def compile(self, source: str, loadstring: bool = False) -> bytes:
+    def compile(self, source: str, loadstring: bool = False,
+                prelude: str | None = None) -> bytes:
         """Compile the snippet into Luau bytecode.
 
         The client only ships the Luau VM, not the compiler, so the
@@ -222,14 +543,32 @@ class Agent:
         client's own luau_load.  A loadstring source is a function of its
         own: it is compiled raw, and when it does not fit into one chunk
         the compiler returns a dispatcher over the parts.
+
+        The file functions of a script come with a snapshot of the
+        workspace; a chunk that only carries an answer gets none, or the
+        flush of the pending writes would start over in it.
         """
         if not COMPILER.exists():
             raise FileNotFoundError(f"compiler not built: {COMPILER} (run: make compile)")
         argv = [str(COMPILER), "-"]
         if loadstring:
             argv.append("--loadstring")
-        proc = subprocess.run(argv, input=source.encode("utf-8", "surrogateescape"),
-                              capture_output=True)
+        text = files_prelude() if prelude is None else prelude
+        handle = tempfile.NamedTemporaryFile("wb", suffix=".luau",
+                                             prefix="wieen-files-",
+                                             dir="/tmp/opencode", delete=False)
+        try:
+            handle.write(text.encode("utf-8", "surrogateescape"))
+            handle.close()
+            argv += ["--files", handle.name]
+            proc = subprocess.run(argv,
+                                  input=source.encode("utf-8", "surrogateescape"),
+                                  capture_output=True)
+        finally:
+            try:
+                os.unlink(handle.name)
+            except OSError:
+                pass
         if proc.returncode != 0 or not proc.stdout:
             raise RuntimeError(proc.stderr.decode(errors="replace").strip()
                                or "compilation failed")
@@ -239,17 +578,27 @@ class Agent:
         """A chunk that raises the message where the script waits for it."""
         message = message[:160]
         try:
-            return self.compile("error(" + lua_quote(message) + ")", loadstring=True)
+            return self.compile("error(" + lua_quote(message) + ")",
+                                loadstring=True, prelude="")
         except Exception:
             return b""
 
     def exec(self, source: str) -> str:
         if self.sock is None and not self.connect():
             raise ConnectionError(f"no agent at {self.path}")
-        assert self.sock is not None
         # the client has no working loadstring, so the script gets one that
         # asks this side to compile the source
-        payload = self.compile(BOOTSTRAP + source)
+        result = self._run(self.compile(BOOTSTRAP + source))
+        # the writes of a script are flushed by the next chunk, and this is
+        # the smallest one: it puts them on the disk right away
+        try:
+            self._run(self.compile("return 1"))
+        except (ConnectionError, OSError):
+            pass
+        return result
+
+    def _run(self, payload: bytes) -> str:
+        assert self.sock is not None
         self.sock.sendall(struct.pack("<I", len(payload)) + payload)
         while True:
             (length,) = struct.unpack("<I", self._recv_exact(4))
@@ -259,8 +608,10 @@ class Agent:
                 # and sends back a chunk that returns it
                 url = data[len(b"\x00http:"):].decode(errors="replace")
                 try:
-                    text = fetch_link(url)
-                    code = self.compile(lua_text_chunk(text), loadstring=True)
+                    data = fetch_link(url)
+                    source = lua_text_chunk(data) if is_text(data) \
+                        else lua_bytes_chunk(data)
+                    code = self.compile(source, loadstring=True)
                 except Exception as error:
                     print(f"wieen: cannot get {url}: {error}", file=sys.stderr)
                     code = self.error_chunk(f"wieen: cannot get {url}")
@@ -275,6 +626,31 @@ class Agent:
                     print(f"wieen: cannot load {url}: {error}",
                           file=sys.stderr)
                     code = self.error_chunk(f"wieen: cannot load {url}")
+            elif data.startswith(b"\x00file:"):
+                # a file function of the script: the IO is done here, and
+                # the answer is a chunk that returns the value
+                payload = data[len(b"\x00file:"):]
+                parts = payload.split(b"\x1f", 2)
+                op = parts[0].decode(errors="replace")
+                raw_path = parts[1].decode("utf-8", "surrogateescape") \
+                    if len(parts) > 1 else ""
+                body = parts[2] if len(parts) > 2 else b""
+                try:
+                    if op == "flush":
+                        flush_op(body)
+                        code = self.compile(
+                            "_G.__wieen_fs.files = " + files_table_lua()
+                            + "\nreturn true", loadstring=True, prelude="")
+                    else:
+                        code = self.compile(
+                            "return " + lua_value(
+                                file_op(op, raw_path,
+                                        body.decode("utf-8", "surrogateescape"))),
+                            loadstring=True)
+                except Exception as error:  # the script sees the error
+                    print(f"wieen: file {op} {raw_path}: {error}",
+                          file=sys.stderr)
+                    code = self.error_chunk(f"wieen: file {op} {raw_path}: {error}")
             elif data.startswith(b"\x00compile:"):
                 # the agent wants a chunk compiled; this one is the source
                 # of a loadstring, so it becomes a function of its own

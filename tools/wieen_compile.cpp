@@ -312,10 +312,38 @@ static bool rewrite_httpget(std::string& text);
 static const char kHttpPrelude[] =
     "_WH = function(u) return (coroutine.yield(\"\\1h:\" .. u))() end\n";
 
+/*
+ * The file functions of an executor.  The client has no filesystem of its
+ * own, so every call is a request to the host: the host does the IO in its
+ * workspace and answers with a value.  The names are the usual ones, so a
+ * script that asks whether it can save its settings gets a yes.
+ */
+static const char kFilePrelude[] =
+    "_WF = _WF or function(op, a, b) return (coroutine.yield(\"\\1f:\" .. op"
+    " .. \"\\31\" .. tostring(a) .. \"\\31\" .. tostring(b)))() end\n"
+    "writefile = writefile or function(p, d) _WF(\"write\", p, d) end\n"
+    "appendfile = appendfile or function(p, d) _WF(\"append\", p, d) end\n"
+    "readfile = readfile or function(p) return _WF(\"read\", p) end\n"
+    "isfile = isfile or function(p) return _WF(\"isfile\", p) end\n"
+    "isfolder = isfolder or function(p) return _WF(\"isfolder\", p) end\n"
+    "makefolder = makefolder or function(p) _WF(\"makefolder\", p) end\n"
+    "delfile = delfile or function(p) _WF(\"delfile\", p) end\n"
+    "delfolder = delfolder or function(p) _WF(\"delfolder\", p) end\n"
+    "listfiles = listfiles or function(p) return _WF(\"listfiles\", p) end\n"
+    "getgenv = getgenv or function() return _G end\n";
+
+/*
+ * The file functions that go in front of a chunk.  The host replaces this
+ * text with its own when it passes --files: the host knows what is in its
+ * workspace, and the functions of a script that must not yield are written
+ * there, against a snapshot of it.
+ */
+static std::string g_file_prelude = kFilePrelude;
+
 static bool compile_source(const std::string& source, lua_CompileOptions options,
                            bool keep_upstream, std::string& out, std::string& error)
 {
-    std::string text = source;
+    std::string text = g_file_prelude + source;
     if (rewrite_httpget(text))
         text = kHttpPrelude + text;
     size_t size = 0;
@@ -828,6 +856,23 @@ int main(int argc, char** argv)
             raw = true;
         if (strcmp(argv[i], "--loadstring") == 0)
             loadstring = true;
+        if (strcmp(argv[i], "--files") == 0 && i + 1 < argc)
+        {
+            FILE* pf = fopen(argv[++i], "rb");
+            if (!pf)
+            {
+                fprintf(stderr, "wieen-compile: cannot open %s\n", argv[i]);
+                return 1;
+            }
+            g_file_prelude.clear();
+            char pbuf[65536];
+            size_t pn;
+            while ((pn = fread(pbuf, 1, sizeof(pbuf), pf)) > 0)
+                g_file_prelude.append(pbuf, pn);
+            fclose(pf);
+            if (!g_file_prelude.empty() && g_file_prelude.back() != '\n')
+                g_file_prelude += '\n';
+        }
     }
     bool wrap = !raw && !loadstring;
 
