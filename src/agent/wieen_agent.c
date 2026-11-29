@@ -2215,8 +2215,14 @@ static void wieen_preresume(void* L)
         ((void (*)(void*))g_installed_original)(L);
     if (g_probing)
     {
-        /* the hook is on a VM that is only being asked who it is: a
-         * command must wait for the real one */
+        /* The hook sits on a VM that is only being asked who it is: the
+         * probe of it must run, a command of the host must not. */
+        if (g_probe_wanted)
+        {
+            g_probe_wanted = 0;
+            g_probe_done = 1;
+            run_probe(L);
+        }
         g_in_preresume = 0;
         return;
     }
