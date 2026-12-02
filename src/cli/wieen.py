@@ -376,7 +376,54 @@ listfiles = function(p)
     for k in pairs(__fs.dirs) do add(k) end
     return out
 end
-getgenv = getgenv or function() return _G end
+-- The environment of a script is the table its own globals live in.
+-- The _G of the client is a scratch table of a few keys, not it, and an
+-- executor script that looks its functions up in getgenv() would see
+-- nothing there.
+local __wieen_env = _G
+if type(getfenv) == "function" then
+    -- the sandbox of the game thread refuses getfenv on a function that
+    -- came from another one, and a chunk that runs there must not die on
+    -- it: the env falls back to _G, and the run of the script outside the
+    -- game thread computes it again.
+    local __ok, __e = pcall(getfenv, 1)
+    if __ok and type(__e) == "table" then __wieen_env = __e end
+end
+getgenv = function() return __wieen_env end
+
+-- The loadstring of the client is disabled: the agent compiles the
+-- source itself.  The global gives the text to it and takes the function
+-- back, the same way a loadstring chunk of the compiler does.
+loadstring = function(src)
+    if not coroutine.isyieldable() then
+        __wieen_ny = true
+        error("wieen-needs-yield")
+    end
+    return coroutine.yield(tostring(src))
+end
+
+-- A container for the guis of a script: the client keeps its own out of
+-- reach, so the PlayerGui is the one that is there.
+gethui = function()
+    local pl = game:GetService("Players").LocalPlayer
+    return (pl and pl:FindFirstChild("PlayerGui")) or game:GetService("Players")
+end
+
+-- task.wait of the client puts the thread into the wait list of its
+-- scheduler, and the scheduler is not the one resuming a thread of ours:
+-- the next call fails with "already 'waiting'".  wait() is a plain yield
+-- that the agent takes itself, so task.wait goes through it.
+local __task_orig = task
+local __wait_orig = wait
+local __task_mt = type(__task_orig) == "table" and getmetatable(__task_orig)
+if type(__task_orig) == "table" and type(__wait_orig) == "function" and
+   not (type(__task_mt) == "table" and rawget(__task_mt, "__wieen_task")) then
+    task = setmetatable({
+        wait = function(t)
+            return __wait_orig(t)
+        end,
+    }, { __index = __task_orig, __wieen_task = true })
+end
 -- Dex takes a saveinstance of the executor when it is there, and otherwise
 -- loads one from a link that no longer exists: the stub keeps the explorer
 -- itself working and says plainly that saving is not there.

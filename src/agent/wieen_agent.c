@@ -1620,15 +1620,32 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                     double secs = strtod(src, 0);
                     if (secs > 0.5)
                         secs = 0.5;
+                    struct timespec t0, t1;
+                    clock_gettime(CLOCK_MONOTONIC, &t0);
                     if (secs > 0)
                         usleep((useconds_t)(secs * 1000000));
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    double dt = (double)(t1.tv_sec - t0.tv_sec) +
+                                (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+                    /*
+                     * wait() of the client returns the time it waited: the
+                     * thread is resumed with that value, so a script that
+                     * takes the delta of a frame gets a number and not nil.
+                     */
+                    char* wtop = *(char**)((char*)thread + LSTATE_TOP);
+                    if (is_mapped(wtop) && is_mapped(wtop + 16))
+                    {
+                        *(double*)wtop = dt;
+                        *(int*)(wtop + 12) = 3; /* the tag of a number */
+                        *(char**)((char*)thread + LSTATE_TOP) = wtop + 16;
+                        nargs = 1;
+                    }
                     if (++waits > 100000)
                     {
                         status = -1;
                         *message = "the script waits over and over";
                         break;
                     }
-                    nargs = 0;
                     continue;
                 }
 
