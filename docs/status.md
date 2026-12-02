@@ -1164,3 +1164,45 @@ that is already 'waiting'`. Таблица `task` у клиента readonly, п
 * `loadstring` определён глобально: клиентский отключён, наш уступает
   исходник агенту и получает функцию обратно.
 * `gethui()` возвращает `PlayerGui` (своего скрытого контейнера нет).
+
+### АПИ исполнителя: копия без агента и без реверса
+
+Скриптам нужен не только `game`, но и сам исполнитель. Большая часть
+его считается прямо в прелюдии, без единой новой RVA:
+
+* `identifyexecutor`, `checkcaller`, `isrbxactive`, `isreadonly`,
+  `iscclosure`/`islclosure`/`newcclosure`/`clonefunction`,
+  `loadfile`, `getrenv`, `getthreadidentity`/`setthreadidentity`,
+  `getfpscap`/`setfpscap`, `queue_on_teleport`, `getrunningscripts`,
+  `getsenv`.
+* `crypt`: base64 и lz4 в настоящем формате, шифр свой — скрипт,
+  который ходит на сервер с чужим форматом, с ним не сойдётся.
+* `rconsole*` поверх `print`/`warn`.
+* `Drawing` — не рисование, а `Frame`/`TextLabel`/`ImageLabel` под
+  `ScreenGui` в `PlayerGui`: линии, квадраты, круги, текст. Скрипт,
+  который проверяет, что это не полифилл, такую проверку не пройдёт —
+  в клиенте нет слоя рисования, который можно было бы отдать.
+* `getcustomasset` кладёт байты в `assets/content/wieen` клиента и
+  отдаёт `rbxasset://wieen/...`.
+
+Две вещи идут через хост, потому что живут не в клиенте:
+
+* `request` — сеть есть у хоста: таблица уходит по сокету и
+  возвращается разобранным ответом, как у настоящего исполнителя.
+* `keypress`/`keyrelease` и `mouse1*`/`mouse2*`/`mousemoveabs`/
+  `mousemoverel`/`mousescroll` — это настоящий ввод сессии через
+  `ydotool`: движок видит собственные события, а не подделку.
+* `setclipboard` — текст держит отдельный процесс (`tools/wieen_clip.py`),
+  потому что буфер принадлежит тому, кто его положил.
+
+`wait` теперь не идёт через клиента: поток уступает агенту время,
+которое просит, и получает обратно прошедшее. Клиентский планировщик
+поток не видит и второй раз его не возобновляет — раньше отсюда и
+лезло `cannot resume non-suspended coroutine` на каждый `task.wait`.
+
+Итог по чужому набору тестов (`fair dunc`): было 14/68, стало 61/68,
+провалов нет. Оставшиеся 6 — то, что без агента не сделать:
+`getrawmetatable`, `setreadonly`, `getconnections`, `fireclickdetector`,
+`fireproximityprompt`, `firetouchinterest`. Проверка полифилла
+`Drawing` падает не из-за нас: `game:GetService("CoreGui")` в этой
+сборке отдаёт `nil` обычному скрипту.

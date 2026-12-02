@@ -1651,7 +1651,12 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
 
                 if (g_compile && g_conn_fd >= 0 && !is_link(src, srclen) &&
                     !(src && srclen > 3 && memcmp(src, "\1h:", 3) == 0) &&
-                    !(src && srclen > 3 && memcmp(src, "\1f:", 3) == 0))
+                    !(src && srclen > 3 && memcmp(src, "\1f:", 3) == 0) &&
+                    !(src && srclen > 3 && memcmp(src, "\1r:", 3) == 0) &&
+                    !(src && srclen > 3 && memcmp(src, "\1c:", 3) == 0) &&
+                    !(src && srclen > 3 && memcmp(src, "\1a:", 3) == 0) &&
+                    !(src && srclen > 3 && memcmp(src, "\1k:", 3) == 0) &&
+                    !(src && srclen > 3 && memcmp(src, "\1m:", 3) == 0))
                 {
                     /*
                      * The client has its own compiler: the source is
@@ -1686,7 +1691,8 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                     }
                 }
 
-                if (g_conn_fd >= 0 && src && srclen && srclen < (8u << 20))
+                if (g_conn_fd >= 0 && src && srclen && srclen < (8u << 20) &&
+                    !(srclen > 3 && memcmp(src, "\1w:", 3) == 0))
                 {
                     {
                         /*
@@ -1699,14 +1705,32 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                          */
                         int http = srclen > 3 && memcmp(src, "\1h:", 3) == 0;
                         int file = srclen > 3 && memcmp(src, "\1f:", 3) == 0;
-                        int link = !http && !file && is_link(src, srclen);
-                        const char* prefix = http ? "\x00" "http:"
-                                                  : file ? "\x00" "file:"
-                                                  : link ? "\x00" "fetch:"
-                                                         : "\x00" "compile:";
-                        size_t plen = http ? 6 : file ? 6 : link ? 7 : 9;
-                        const char* body = (http || file) ? src + 3 : src;
-                        size_t bodylen = srclen - ((http || file) ? 3 : 0);
+                        int rq = srclen > 3 && memcmp(src, "\1r:", 3) == 0;
+                        int clip = srclen > 3 && memcmp(src, "\1c:", 3) == 0;
+                        int asset = srclen > 3 && memcmp(src, "\1a:", 3) == 0;
+                        int key = srclen > 3 && memcmp(src, "\1k:", 3) == 0;
+                        int mouse = srclen > 3 && memcmp(src, "\1m:", 3) == 0;
+                        int host = http || file || rq || clip || asset ||
+                                   key || mouse;
+                        int link = !host && is_link(src, srclen);
+                        const char* prefix =
+                            http ? "\x00" "http:"
+                                 : file ? "\x00" "file:"
+                                        : rq ? "\x00" "request:"
+                                             : clip ? "\x00" "clipboard:"
+                                                    : asset ? "\x00" "asset:"
+                                                            : key ? "\x00" "key:"
+                                                                  : mouse
+                                                                      ? "\x00" "mouse:"
+                                                                      : link
+                                                                          ? "\x00" "fetch:"
+                                                                          : "\x00" "compile:";
+                        size_t plen = http ? 6 : file ? 6 : rq ? 9
+                                            : clip ? 11 : asset ? 7
+                                                   : key ? 5 : mouse ? 7
+                                                          : link ? 7 : 9;
+                        const char* body = host ? src + 3 : src;
+                        size_t bodylen = srclen - (host ? 3 : 0);
                         char* req = (char*)malloc(plen + bodylen);
                         if (!req)
                         {
@@ -1784,6 +1808,48 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                  * resume a thread of ours, so the frame is waited for here
                  * and the time it took is the value of the wait.
                  */
+                if (src && srclen > 3 && memcmp(src, "\1w:", 3) == 0)
+                {
+                    /*
+                     * A wait of our own: the script named the time it
+                     * wants, the agent sleeps and answers with the time
+                     * that passed.  The scheduler of the game never sees
+                     * the thread, so it cannot resume it a second time.
+                     */
+                    char want_text[32];
+                    size_t wn = srclen - 3;
+                    if (wn > sizeof(want_text) - 1)
+                        wn = sizeof(want_text) - 1;
+                    memcpy(want_text, src + 3, wn);
+                    want_text[wn] = 0;
+                    double want = atof(want_text);
+                    if (want < 0)
+                        want = 0;
+                    if (want > 30)
+                        want = 30;
+                    struct timespec t0, t1;
+                    clock_gettime(CLOCK_MONOTONIC, &t0);
+                    usleep((useconds_t)(want * 1e6) + 16000);
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    double dt = (double)(t1.tv_sec - t0.tv_sec) +
+                                (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+                    char* top = *(char**)((char*)thread + LSTATE_TOP);
+                    if (is_mapped(top) && is_mapped(top + 16))
+                    {
+                        *(double*)top = dt;
+                        *(int*)(top + 12) = 3; /* the tag of a number */
+                        *(char**)((char*)thread + LSTATE_TOP) = top + 16;
+                        nargs = 1;
+                    }
+                    if (++waits > 100000)
+                    {
+                        status = -1;
+                        *message = "the script waits over and over";
+                        break;
+                    }
+                    continue;
+                }
+
                 if (!src || srclen == 0)
                 {
                     struct timespec t0, t1;
