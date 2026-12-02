@@ -537,26 +537,17 @@ gethui = function()
     return (pl and pl:FindFirstChild("PlayerGui")) or game:GetService("Players")
 end
 
--- A wait of the client puts the thread into the wait list of its
--- scheduler, and that scheduler is not the one resuming a thread of ours:
--- the thread is resumed twice, and the second resume fails with
--- "cannot resume non-suspended coroutine".  The agent takes a wait of its
--- own instead: the thread yields the time it wants and comes back with
--- the time that passed.
-local function __wieen_wait(t)
-    if not coroutine.isyieldable() then
-        __wieen_ny = true
-        error("wieen-needs-yield")
-    end
-    local dt = coroutine.yield("\1w:" .. tostring(tonumber(t) or 0))
-    return tonumber(dt) or 0
-end
-wait = __wieen_wait
+-- task.wait of the client puts the thread into the wait list of its
+-- scheduler, and the scheduler is not the one resuming a thread of ours:
+-- the thread is resumed twice, and the second resume of it fails with
+-- "cannot resume non-suspended coroutine".  The failure stays inside the
+-- scheduler, so the script goes on; the agent answers the wait with the
+-- time that passed.
 local __task_orig = task
 local __task_mt = type(__task_orig) == "table" and getmetatable(__task_orig)
-if type(__task_orig) == "table" and
+if type(__task_orig) == "table" and type(wait) == "function" and
    not (type(__task_mt) == "table" and rawget(__task_mt, "__wieen_task")) then
-    task = setmetatable({ wait = __wieen_wait },
+    task = setmetatable({ wait = wait },
                         { __index = __task_orig, __wieen_task = true })
 end
 -- ---------------------------------------------------------------- the api

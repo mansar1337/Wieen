@@ -1266,10 +1266,12 @@ class Window(QMainWindow):
         self.launch_proc = proc
         proc.setWorkingDirectory(str(REPO))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        # The greeting needs the game thread: without this the agent builds
-        # a low-capability thread where game:GetService("Players") is nil.
+        # A chunk in the thread of the game is fast, but a script that
+        # waits there leaves the thread of the game in the wait list of the
+        # client's scheduler, and the second resume of it kills the client.
+        # The agent runs the script in a thread of its own instead.
         env = QProcessEnvironment.systemEnvironment()
-        env.insert("WIEEN_INTHREAD", "1")
+        env.remove("WIEEN_INTHREAD")
         proc.setProcessEnvironment(env)
         proc.readyReadStandardOutput.connect(self.read_launch)
         proc.finished.connect(self.launch_done)

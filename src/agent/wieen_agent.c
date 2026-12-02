@@ -1691,8 +1691,7 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                     }
                 }
 
-                if (g_conn_fd >= 0 && src && srclen && srclen < (8u << 20) &&
-                    !(srclen > 3 && memcmp(src, "\1w:", 3) == 0))
+                if (g_conn_fd >= 0 && src && srclen && srclen < (8u << 20))
                 {
                     {
                         /*
@@ -1808,48 +1807,6 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                  * resume a thread of ours, so the frame is waited for here
                  * and the time it took is the value of the wait.
                  */
-                if (src && srclen > 3 && memcmp(src, "\1w:", 3) == 0)
-                {
-                    /*
-                     * A wait of our own: the script named the time it
-                     * wants, the agent sleeps and answers with the time
-                     * that passed.  The scheduler of the game never sees
-                     * the thread, so it cannot resume it a second time.
-                     */
-                    char want_text[32];
-                    size_t wn = srclen - 3;
-                    if (wn > sizeof(want_text) - 1)
-                        wn = sizeof(want_text) - 1;
-                    memcpy(want_text, src + 3, wn);
-                    want_text[wn] = 0;
-                    double want = atof(want_text);
-                    if (want < 0)
-                        want = 0;
-                    if (want > 30)
-                        want = 30;
-                    struct timespec t0, t1;
-                    clock_gettime(CLOCK_MONOTONIC, &t0);
-                    usleep((useconds_t)(want * 1e6) + 16000);
-                    clock_gettime(CLOCK_MONOTONIC, &t1);
-                    double dt = (double)(t1.tv_sec - t0.tv_sec) +
-                                (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
-                    char* top = *(char**)((char*)thread + LSTATE_TOP);
-                    if (is_mapped(top) && is_mapped(top + 16))
-                    {
-                        *(double*)top = dt;
-                        *(int*)(top + 12) = 3; /* the tag of a number */
-                        *(char**)((char*)thread + LSTATE_TOP) = top + 16;
-                        nargs = 1;
-                    }
-                    if (++waits > 100000)
-                    {
-                        status = -1;
-                        *message = "the script waits over and over";
-                        break;
-                    }
-                    continue;
-                }
-
                 if (!src || srclen == 0)
                 {
                     struct timespec t0, t1;
