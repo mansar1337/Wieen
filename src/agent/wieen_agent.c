@@ -104,12 +104,12 @@ static const unsigned char SIG_RESUME[] = {
 static const unsigned char SIG_LOAD[] = {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
     0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x68, 0x49, 0x89, 0xd5,
-    0x49, 0x89, 0xf7,
+    0x49, 0x89, 0xf6, 0x48, 0x89, 0xfb,
 };
 static const unsigned char SIG_TOLSTRING[] = {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50,
     0x48, 0x89, 0xd3, 0x41, 0x89, 0xf7, 0x49, 0x89, 0xfe, 0x85,
-    0xf6, 0x7e, 0x23,
+    0xf6, 0x7e, 0x26,
 };
 
 /*
@@ -120,20 +120,20 @@ static const unsigned char SIG_TOLSTRING[] = {
  */
 static const unsigned char SIG_NEWTHREAD[] = {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xfb,
-    0x48, 0x8b, 0x47, 0x38, 0x48, 0x8b, 0x48, 0x50, 0x48, 0x3b,
-    0x48, 0x48,
+    0x48, 0x8b, 0x47, 0x68, 0x48, 0x8b, 0x48, 0x38, 0x48, 0x3b,
+    0x48, 0x30,
 };
 
 static const struct signature SIGNATURES[] = {
-    {"lua_resume", SIG_RESUME, (int)sizeof(SIG_RESUME), 0x22e9432UL},
-    {"luau_load", SIG_LOAD, (int)sizeof(SIG_LOAD), 0x22e4b72UL},
-    {"lua_tolstring", SIG_TOLSTRING, (int)sizeof(SIG_TOLSTRING), 0x22e5f48UL},
-    {"lua_newthread", SIG_NEWTHREAD, (int)sizeof(SIG_NEWTHREAD), 0x22e24d7UL},
+    {"lua_resume", SIG_RESUME, (int)sizeof(SIG_RESUME), 0x23c505eUL},
+    {"luau_load", SIG_LOAD, (int)sizeof(SIG_LOAD), 0x23bec4aUL},
+    {"lua_tolstring", SIG_TOLSTRING, (int)sizeof(SIG_TOLSTRING), 0x23c5491UL},
+    {"lua_newthread", SIG_NEWTHREAD, (int)sizeof(SIG_NEWTHREAD), 0x23bc760UL},
 };
 #define WIEEN_NSIG (int)(sizeof(SIGNATURES) / sizeof(SIGNATURES[0]))
 
 /* the first 16 MiB of the client the tables were made for */
-#define WIEEN_KNOWN_HASH 0x18d8af04a276288dULL
+#define WIEEN_KNOWN_HASH 0xd79ffc140570c3aeULL
 
 /*
  * The client has no standalone lua_pcall: its lapi call was inlined, and only
@@ -141,8 +141,8 @@ static const struct signature SIGNATURES[] = {
  * VM copy, validated against the known client image.  A pcall is rebuilt from
  * them exactly as upstream lapi.cpp does it.
  */
-#define LUA_RVA_D_PCALL 0x22e5729UL
-#define LUA_RVA_D_CALL 0x22e5b93UL
+#define LUA_RVA_D_PCALL 0x23bff3bUL
+#define LUA_RVA_D_CALL 0x23df6f2UL
 
 static fn_load g_load;
 static fn_compile g_compile;
@@ -172,20 +172,31 @@ static int write_exact(int fd, const void* buf, size_t len);
  *   +0x40 holds the first slot of the stack array, +0x30 the current
  *   call info, +0x08/+0x0a the C call counters and +0x03 the status.
  */
-#define LSTATE_GLOBAL 0x38
-#define LSTATE_STACK 0x40
-#define LSTATE_TOP 0x48
-#define LSTATE_BASE 0x50
-#define LSTATE_CI 0x30
-#define LSTATE_NCCALLS 0x08
-#define LSTATE_BASECALLS 0x0a
-#define LSTATE_STATUS 0x03
+/*
+ * The callback block of the client inside global_State.  The offsets are read
+ * off lua_resume: it loads the pre-resume hook from [g+0x690] and the
+ * post-resume hook from [g+0x648] right after the resume, and the state
+ * initialiser stores the userthread callback at [g+0x658].
+ */
+#define CB_PRERESUME 0x690
+#define CB_POSTRESUME 0x648
+#define CB_USERTHREAD 0x658
+#define CB_MARKER 0x6b0
+
+#define LSTATE_GLOBAL 0x68
+#define LSTATE_STACK 0x70
+#define LSTATE_TOP 0x80
+#define LSTATE_BASE 0x78
+#define LSTATE_CI 0x58
+#define LSTATE_NCCALLS 0x30
+#define LSTATE_BASECALLS 0x32
+#define LSTATE_STATUS 0x05
 #define LSTATE_ACTIVE 0x06
 /* the set of capabilities of Roblox for the thread */
 #define LSTATE_CAPS 0x0c
 /* the sandbox context of a thread: its capability mask is a u64 at +0x80 */
-#define LSTATE_CTX 0x20
-#define WIEEN_CTX_CAPS 0x80
+#define LSTATE_CTX 0x48
+#define WIEEN_CTX_CAPS 0x48
 
 /* ------------------------------------------------------------------ */
 /* logging                                                            */
@@ -299,6 +310,8 @@ static int take_flag_file(const char* name)
 
 /* The map of memory of the agent is a snapshot and the client keeps
  * mapping more, so a dump asks the kernel about the page itself. */
+static int in_client_text(unsigned long p);
+
 static int page_is_mapped(const void* p)
 {
     unsigned long page = (unsigned long)p & ~0xFFFUL;
@@ -849,13 +862,13 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
     {
         if (env_flag("WIEEN_NOUSERTHREAD"))
         {
-            void** cb = (void**)((char*)*(void**)((char*)parent + LSTATE_GLOBAL) + 0x6a0);
+            void** cb = (void**)((char*)*(void**)((char*)parent + LSTATE_GLOBAL) + CB_USERTHREAD);
             userthread = *cb;
             *cb = 0;
         }
         thread = g_newthread(parent);
         if (env_flag("WIEEN_NOUSERTHREAD"))
-            *(void**)((char*)*(void**)((char*)parent + LSTATE_GLOBAL) + 0x6a0) = userthread;
+            *(void**)((char*)*(void**)((char*)parent + LSTATE_GLOBAL) + CB_USERTHREAD) = userthread;
     }
     int pushed = thread != 0;
 
@@ -884,11 +897,14 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
          * agent makes has none, so the set of the thread of the game is
          * copied into it: the mask lives at +0x0c of the state.
          */
-        unsigned int caps =
-            *(unsigned int*)((const unsigned char*)parent + LSTATE_CAPS);
-        caps |= g_rich_caps;
-        *(unsigned int*)((unsigned char*)thread + LSTATE_CAPS) = caps;
-        wieen_log("wieen: the capabilities of the thread are %#x\n", caps);
+        if (env_flag("WIEEN_COPYCAPS"))
+        {
+            unsigned int caps =
+                *(unsigned int*)((const unsigned char*)parent + LSTATE_CAPS);
+            caps |= g_rich_caps;
+            *(unsigned int*)((unsigned char*)thread + LSTATE_CAPS) = caps;
+            wieen_log("wieen: the capabilities of the thread are %#x\n", caps);
+        }
 
         if (env_flag("WIEEN_CTXSCAN"))
         {
@@ -1003,6 +1019,7 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
              */
             char** ptop = (char**)((char*)parent + LSTATE_TOP);
             char** pbase = (char**)((char*)parent + LSTATE_BASE);
+            char** pstack = (char**)((char*)parent + LSTATE_STACK);
             wieen_log("wieen: the stack of the game: base %p top %p\n",
                       (void*)*pbase, (void*)*ptop);
             if (env_flag("WIEEN_SANDBOXLOG"))
@@ -1177,8 +1194,8 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
             if (env_flag("WIEEN_CHECKERLOG"))
             {
                 typedef void* (*fn_single)(void*, int);
-                fn_single single = (fn_single)(g_base + 0x2992ee0UL);
-                unsigned char* rec = (unsigned char*)(g_base + 0x6f85d50UL);
+                fn_single single = (fn_single)(g_base + 0x2C09BE0UL);
+                unsigned char* rec = (unsigned char*)(g_base + 0x713E8A8UL);
                 refresh_maps();
                 if (map_contains(rec + 0x18))
                 {
@@ -1210,14 +1227,42 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                             ? *(void**)((char*)closure + 0x18)
                             : 0;
 
-            void** penv = (env && is_mapped((char*)env + 0x70))
-                              ? (void**)((char*)env + 0x70)
+            /*
+             * The env of a chunk is a Table.  The field the old build kept
+             * the mask of the sandbox in moved with the table layout, and
+             * the obvious candidates are the links of the collector: a
+             * write into the wrong one makes the sweep walk a string.  So
+             * the lend is off unless the field is asked for by name.
+             */
+            /*
+             * The accessor the client uses to judge a call (0x22d2e44)
+             * takes the env of the running closure, reads a pointer at
+             * env+0x28 and falls back to the default mask at 0x7203a40
+             * when it is nil.  So that field is the caps of the env, and a
+             * chunk loaded by the agent starts with it empty.
+             */
+            void** penv = (env && is_mapped((char*)env + 0x28))
+                              ? (void**)((char*)env + 0x28)
                               : 0;
             void* savedenv = penv ? *penv : 0;
             int lenved = 0;
             if (env_flag("WIEEN_ENVLOG"))
+            {
                 wieen_log("wieen: the env of the chunk: closure %p env %p "
                           "mask %p\n", closure, env, penv ? *penv : 0);
+                if (env && page_is_mapped(env))
+                    for (int k = 0; k < 0x200; k += 8)
+                    {
+                        unsigned long v = *(unsigned long*)((char*)env + k);
+                        const char* note = "";
+                        if (in_client_text(v))
+                            note = "  <- text";
+                        else if (v > 0x1000 && page_is_mapped((void*)v))
+                            note = "  <- ptr";
+                        wieen_log("wieen:   env+%03x = %#018lx%s\n", k, v,
+                                  note);
+                    }
+            }
             const char* ecaps = getenv("WIEEN_ENVCAPS");
             /*
              * The chunk creates functions that live on after the call:
@@ -1261,7 +1306,8 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
             unsigned long long* penv190 = 0;
             unsigned long long saved190 = 0;
             int lent190 = 0;
-            if (env && page_is_mapped((char*)env + 0x190) &&
+            if (env_flag("WIEEN_ENV190") && env &&
+                page_is_mapped((char*)env + 0x190) &&
                 looks_like_caps(*(unsigned long long*)((char*)env + 0x190)))
             {
                 penv190 = (unsigned long long*)((char*)env + 0x190);
@@ -1305,9 +1351,9 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
             unsigned long long* pdef = 0;
             unsigned long long saveddef = 0;
             int lentdef = 0;
-            if (page_is_mapped((char*)g_base + 0x703eb90UL))
+            if (page_is_mapped((char*)g_base + 0x7203a40UL))
             {
-                pdef = (unsigned long long*)(g_base + 0x703eb90UL);
+                pdef = (unsigned long long*)(g_base + 0x7203a40UL);
                 saveddef = *pdef;
                 *pdef = ~0ULL;
                 lentdef = 1;
@@ -1336,25 +1382,30 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
              */
             void* chkobj = 0;
             const char* ckcaps = getenv("WIEEN_CHECKERCAPS");
-            if (!ckcaps || *ckcaps != '0' || ckcaps[1])
+            /*
+             * The offsets of the fields of that object are not settled for
+             * this build: 0x2c09be0 is not the accessor the old one was, so
+             * the lend is opt-in until the layout is read off the build.
+             */
+            if (ckcaps && *ckcaps == '1')
             {
                 typedef void* (*fn_single)(void*, int);
-                fn_single single = (fn_single)(g_base + 0x2992ee0UL);
+                fn_single single = (fn_single)(g_base + 0x2C09BE0UL);
                 refresh_maps();
                 refresh_maps();
                 for (int idx = 0; idx < 6; idx++)
                 {
-                    void* chk = single((void*)(g_base + 0x6f85d50UL), idx);
-                    if (!chk || !map_contains((char*)chk + 0x38))
+                    void* chk = single((void*)(g_base + 0x713E8A8UL), idx);
+                    if (!chk || !map_contains((char*)chk + 0x30))
                         continue;
                     chkall[chkcount] = chk;
                     unsigned long long* pc =
-                        (unsigned long long*)((char*)chk + 0x30);
+                        (unsigned long long*)((char*)chk + 0x28);
                     chksaved[chkcount] = *pc;
                     *pc = (ckcaps && *ckcaps && strcmp(ckcaps, "0") != 0)
                               ? strtoull(ckcaps, 0, 0)
                               : ~0ULL;
-                    *(unsigned long long*)((char*)chk + 0x38) = 0;
+                    *(unsigned long long*)((char*)chk + 0x30) = 0;
                     wieen_log("wieen: checker %d at %p, its caps are lent as "
                               "%#llx (was %#llx)\n", idx, chk, *pc,
                               chksaved[chkcount]);
@@ -1363,7 +1414,7 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                 if (chkcount)
                 {
                     chkobj = chkall[0];
-                    pchk = (unsigned long long*)((char*)chkall[0] + 0x30);
+                    pchk = (unsigned long long*)((char*)chkall[0] + 0x28);
                     savedchk = chksaved[0];
                 }
                 else
@@ -1379,8 +1430,8 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                 g_guard_n = 0;
                 for (int idx = 0; idx < chkcount; idx++)
                 {
-                    guard_add((char*)chkall[idx] + 0x30, ~0ULL);
-                    guard_add((char*)chkall[idx] + 0x38, 0);
+                    guard_add((char*)chkall[idx] + 0x28, ~0ULL);
+                    guard_add((char*)chkall[idx] + 0x30, 0);
                 }
                 if (lent100)
                     guard_add(p100, *p100);
@@ -1479,7 +1530,7 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                 {
                     wieen_log("wieen: the script yields, it runs outside the "
                               "thread of the game\n");
-                    *ptop = savedtop;
+                    *ptop = *pstack + savedoffset;
                     fallback = 1;
                     status = 0;
                 }
@@ -1505,7 +1556,7 @@ static int run_one(void* parent, const unsigned char* chunk, size_t bclen,
                 {
                     wieen_log("wieen: the script needs a yield, it runs "
                               "outside the thread of the game\n");
-                    *ptop = savedtop;
+                    *ptop = *pstack + savedoffset;
                     fallback = 1;
                 }
                 status = 0;
@@ -2374,16 +2425,16 @@ static int looks_like_global_state(unsigned char* g, unsigned long lo, unsigned 
 {
     if ((unsigned long)g < lo || (unsigned long)g + 0x720 > hi)
         return 0;
-    unsigned long userthread = *(unsigned long*)(g + 0x6a0);
+    unsigned long userthread = *(unsigned long*)(g + CB_USERTHREAD);
     if (!in_client_text(userthread))
         return 0;
-    unsigned long pre = *(unsigned long*)(g + 0x678);
-    unsigned long post = *(unsigned long*)(g + 0x650);
+    unsigned long pre = *(unsigned long*)(g + CB_PRERESUME);
+    unsigned long post = *(unsigned long*)(g + CB_POSTRESUME);
     if (pre && !in_client_text(pre))
         return 0;
     if (post && !in_client_text(post))
         return 0;
-    unsigned long marker = *(unsigned long*)(g + 0x6b0);
+    unsigned long marker = *(unsigned long*)(g + CB_MARKER);
     if (marker > 0x10000)
         return 0;
     return 1;
@@ -2467,15 +2518,136 @@ static int g_candidate_count;
 
 static void dump_candidate(unsigned char* g)
 {
-    wieen_log("wieen: candidate g=%p cb[0x650]=%#lx cb[0x678]=%#lx "
-              "cb[0x6a0]=%#lx cb[0x6b0]=%#lx\n",
-              g, *(unsigned long*)(g + 0x650), *(unsigned long*)(g + 0x678),
-              *(unsigned long*)(g + 0x6a0), *(unsigned long*)(g + 0x6b0));
+    wieen_log("wieen: candidate g=%p pre=%#lx post=%#lx userthread=%#lx "
+              "marker=%#lx\n",
+              g, *(unsigned long*)(g + CB_PRERESUME),
+              *(unsigned long*)(g + CB_POSTRESUME),
+              *(unsigned long*)(g + CB_USERTHREAD),
+              *(unsigned long*)(g + CB_MARKER));
 }
 
 /* Scan resident pages only: the mimalloc arena reserves a gigabyte and
  * most of it is untouched, and faulting all of it in just to read zeros
  * would cost more than the search. */
+/*
+ * A window of words around a hit, so the layout of the global state can be
+ * read off the live image when the client moves its fields again.  Only the
+ * hits of the exact needle are dumped, and only a few of them.
+ */
+static int g_scan_dump;
+static int g_probe_done;
+
+/*
+ * When the client moves the fields of global_State the callback stays where
+ * it is in memory but its offset inside the state changes.  So instead of
+ * assuming the offset, every plausible one is tried: for each candidate
+ * base the words of the state are read, and the one that holds a pointer to
+ * a lua_State which points back at the base and has a sane stack wins.
+ */
+/*
+ * The mask of the sandbox is a 64-bit value the client keeps somewhere near
+ * the state.  Rather than guess the field, the known mask is looked for in
+ * the words of the state and in the objects the state points at, so the
+ * offsets of the context and of the mask are read off the live client.
+ */
+static void probe_state(unsigned char* L)
+{
+    wieen_log("wieen: state %p, words:\n", (void*)L);
+    for (int k = 0; k < 0x120; k += 8)
+    {
+        unsigned long v = *(unsigned long*)(L + k);
+        const char* note = "";
+        if (in_client_text(v))
+            note = "  <- text";
+        else if (v > 0x1000 && page_is_mapped((void*)v))
+            note = "  <- ptr";
+        wieen_log("wieen:   +%03x = %#018lx%s\n", k, v, note);
+    }
+    for (int k = 0; k < 0x120; k += 8)
+    {
+        unsigned long v = *(unsigned long*)(L + k);
+        if (v < 0x1000 || !page_is_mapped((void*)v))
+            continue;
+        for (int r = 0; r < 0x400; r += 8)
+        {
+            if (!page_is_mapped((void*)(v + r)))
+                break;
+            unsigned long w = *(unsigned long*)(v + r);
+            if (w == 0x303fffffffffff0bULL || w == 0x3fffffffff0bULL ||
+                w == 0x3fffffffffff0bULL)
+                wieen_log("wieen:   mask %#lx at [L+%#x]+%#x\n", w, k, r);
+        }
+    }
+}
+
+static void probe_layout(unsigned long hit)
+{
+    wieen_log("wieen: probing the layout around %p\n", (void*)hit);
+    for (unsigned long o = 0x400; o <= 0x800; o += 8)
+    {
+        unsigned char* g = (unsigned char*)(hit - o);
+        if (!page_is_mapped(g) || !page_is_mapped(g + 0x200))
+            continue;
+        int states = 0;
+        for (int k = 0; k < 0x200; k += 8)
+        {
+            unsigned long v = *(unsigned long*)(g + k);
+            if (v < 0x1000 || in_client_text(v) || !page_is_mapped((void*)v))
+                continue;
+            unsigned char* L = (unsigned char*)v;
+            if (!page_is_mapped(L + LSTATE_TOP))
+                continue;
+            if (*(unsigned long*)(L + LSTATE_GLOBAL) != (unsigned long)g)
+                continue;
+            unsigned long st = *(unsigned long*)(L + LSTATE_STACK);
+            unsigned long tp = *(unsigned long*)(L + LSTATE_TOP);
+            unsigned long bs = *(unsigned long*)(L + LSTATE_BASE);
+            if (!page_is_mapped((void*)st) || !page_is_mapped((void*)tp) ||
+                !page_is_mapped((void*)bs))
+                continue;
+            if (tp < bs || bs < st || tp - st > 0x400000)
+                continue;
+            if (++states == 1)
+            {
+                probe_state(L);
+                wieen_log("wieen:   callback at g+%#lx, mainthread at g+%#lx -> "
+                          "%p (stack %p top %p base %p)\n", o, (unsigned long)k,
+                          (void*)L, (void*)st, (void*)tp, (void*)bs);
+            }
+        }
+        if (states)
+            wieen_log("wieen:   g = hit-%#lx: %d back-pointers\n", o, states);
+        if (states && !g_probe_done)
+        {
+            g_probe_done = 1;
+            wieen_log("wieen: the state at %p, word by word:\n", (void*)g);
+            for (int k = 0; k < 0x700; k += 8)
+            {
+                unsigned long v = *(unsigned long*)(g + k);
+                const char* note = "";
+                if (in_client_text(v))
+                    note = "  <- text";
+                else if (v > 0x1000 && page_is_mapped((void*)v))
+                    note = "  <- ptr";
+                wieen_log("wieen:   +%03x = %#018lx%s\n", k, v, note);
+            }
+        }
+    }
+}
+
+static void dump_window(unsigned long q)
+{
+    wieen_log("wieen: gscan window around %p (the hit is at +0x40):\n",
+              (void*)(q - 0x40));
+    for (long off = -0x40; off <= 0x40; off += 8)
+    {
+        unsigned long v = *(unsigned long*)(q + off);
+        int in_text = in_client_text(v);
+        wieen_log("wieen:   %s%+#04lx = %#018lx%s\n", off == 0 ? ">>" : "  ",
+                  off, v, in_text ? "  <- text" : "");
+    }
+}
+
 static unsigned char* scan_region(unsigned long lo, unsigned long hi,
                                   unsigned long anchor)
 {
@@ -2485,6 +2657,7 @@ static unsigned char* scan_region(unsigned long lo, unsigned long hi,
     if (!vec)
         return 0;
     unsigned char* found = 0;
+    int dumped = 0;
     for (unsigned long base = lo; base < hi; base += chunk)
     {
         unsigned long len = hi - base < chunk ? hi - base : chunk;
@@ -2502,7 +2675,15 @@ static unsigned char* scan_region(unsigned long lo, unsigned long hi,
                 int hit = anchor ? v == anchor : in_client_text(v);
                 if (!hit)
                     continue;
-                unsigned long g = q - 0x6a0;
+                if (g_scan_dump && anchor && dumped < 8)
+                {
+                    dumped++;
+                    if (env_flag("WIEEN_GSPROBE") && dumped == 1)
+                        probe_layout(q);
+                    else
+                        dump_window(q);
+                }
+                unsigned long g = q - CB_USERTHREAD;
                 if (!looks_like_global_state((unsigned char*)g, lo, hi) ||
                     !has_state_reference(g, lo, hi))
                     continue;
@@ -2525,9 +2706,10 @@ static unsigned char* find_global_state(void)
 {
     if (!g_text_count)
         return 0;
+    g_scan_dump = env_flag("WIEEN_GSCAN");
 
     /*
-     * In this client the userthread callback Roblox stores at g+0x6a0 is
+     * In this client the userthread callback Roblox stores at g+0x658 is
      * the function at base+0x22e260b.  Use it as a needle when the code
      * there still matches; otherwise fall back to any pointer into the
      * client text, which is a much broader but still usable search.
@@ -2536,7 +2718,7 @@ static unsigned char* find_global_state(void)
         0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
         0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xf6, 0x49, 0x89, 0xfc,
     };
-    unsigned long needle = g_base + 0x22e260bUL;
+    unsigned long needle = g_base + 0x23bc897UL;
     static int said;
     int have_needle =
         memcmp((void*)needle, SIG_USERTHREAD, sizeof(SIG_USERTHREAD)) == 0;
@@ -2586,7 +2768,7 @@ static void remove_preresume(void)
 {
     if (!g_installed_g)
         return;
-    __atomic_store_n((void**)(g_installed_g + 0x678), g_installed_original,
+    __atomic_store_n((void**)(g_installed_g + CB_PRERESUME), g_installed_original,
                      __ATOMIC_RELEASE);
     wieen_log("wieen: the callback is taken out of %p\n", g_installed_g);
     g_installed_g = 0;
@@ -2598,8 +2780,8 @@ static int install_preresume(unsigned char* g)
     if (g_installed_g == g)
         return 1;
     remove_preresume();
-    g_installed_original = *(void**)(g + 0x678);
-    __atomic_store_n((void**)(g + 0x678), (void*)wieen_preresume,
+    g_installed_original = *(void**)(g + CB_PRERESUME);
+    __atomic_store_n((void**)(g + CB_PRERESUME), (void*)wieen_preresume,
                      __ATOMIC_RELEASE);
     g_installed_g = g;
     wieen_log("wieen: global state at %p, preresume %p -> %p\n", g,
@@ -2789,8 +2971,8 @@ static void* watcher_thread(void* arg)
             continue;
 
         int installed =
-            g_installed_g && is_mapped(g_installed_g + 0x678) &&
-            *(void**)(g_installed_g + 0x678) == (void*)wieen_preresume;
+            g_installed_g && is_mapped(g_installed_g + CB_PRERESUME) &&
+            *(void**)(g_installed_g + CB_PRERESUME) == (void*)wieen_preresume;
 
         if (installed && !g_want_experience)
             continue; /* the hook is where the game runs its scripts */
@@ -3659,12 +3841,51 @@ retry:
         }
     }
 
-    if (hash == WIEEN_KNOWN_HASH)
+    /*
+     * The two entry points of the VM are taken at the offset of the build
+     * the tables were made for.  When the client moves, the offsets are
+     * checked against their prologues and looked up by signature if they
+     * no longer match.
+     */
     {
-        g_pcall = (fn_raw_pcall)((unsigned char*)g_base + LUA_RVA_D_PCALL);
-        g_dcall = (fn_dcall)((unsigned char*)g_base + LUA_RVA_D_CALL);
-        wieen_log("wieen: luaD_pcall at %p, luaD_call at %p\n",
-                  (void*)g_pcall, (void*)g_dcall);
+        static const unsigned char SIG_D_PCALL[] = {
+            0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+            0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x4d, 0x89, 0xc5,
+            0x49, 0x89, 0xce, 0x48, 0x89, 0xfb,
+        };
+        static const unsigned char SIG_D_CALL[] = {
+            0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+            0x41, 0x54, 0x53, 0x50, 0x89, 0x55, 0xd4, 0x49, 0x89, 0xf4,
+            0x48, 0x89, 0xfb,
+        };
+        unsigned long pc = LUA_RVA_D_PCALL;
+        unsigned long dc = LUA_RVA_D_CALL;
+        if (memcmp((unsigned char*)g_base + pc, SIG_D_PCALL,
+                   sizeof(SIG_D_PCALL)) != 0)
+        {
+            unsigned char* p = 0;
+            for (int i = 0; i < g_text_count && !p; i++)
+                p = find_signature((unsigned char*)g_text_lo[i],
+                                   (unsigned char*)g_text_hi[i],
+                                   SIG_D_PCALL, sizeof(SIG_D_PCALL));
+            if (p)
+                pc = (unsigned long)(p - (unsigned char*)g_base);
+        }
+        if (memcmp((unsigned char*)g_base + dc, SIG_D_CALL,
+                   sizeof(SIG_D_CALL)) != 0)
+        {
+            unsigned char* p = 0;
+            for (int i = 0; i < g_text_count && !p; i++)
+                p = find_signature((unsigned char*)g_text_lo[i],
+                                   (unsigned char*)g_text_hi[i],
+                                   SIG_D_CALL, sizeof(SIG_D_CALL));
+            if (p)
+                dc = (unsigned long)(p - (unsigned char*)g_base);
+        }
+        g_pcall = (fn_raw_pcall)((unsigned char*)g_base + pc);
+        g_dcall = (fn_dcall)((unsigned char*)g_base + dc);
+        wieen_log("wieen: luaD_pcall at %p (offset %#lx), luaD_call at %p "
+                  "(offset %#lx)\n", (void*)g_pcall, pc, (void*)g_dcall, dc);
     }
 
     const char* altpcall = getenv("WIEEN_ALTPCALL");
